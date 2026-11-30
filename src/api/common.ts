@@ -75,7 +75,9 @@ export interface Limiters {
 }
 
 export const createLimiters = (ctx: Ctx): Limiters => ({
-  account: new RateLimiter(10, 60_000, 10_000, "evict-least-used"),
+  // Fail closed at capacity. 100,000 buckets against a per-address limit of 100 a minute means filling it needs a sustained
+  // flood from about 1,000 source addresses; ten times the previous room, for roughly 20 MB at worst.
+  account: new RateLimiter(10, 60_000, 100_000),
   address: new RateLimiter(100, 60_000, 10_000, "evict-oldest"),
   session: new RateLimiter(ctx.settings.sessionRequestsPerMinute, 60_000),
 });

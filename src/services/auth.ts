@@ -94,23 +94,31 @@ export async function login(ctx: Ctx, email: string, password: string, workspace
   const row = user.rows[0];
   const ok = await verifyPassword(password, row?.password_hash ?? DUMMY_HASH);
   if (!row || !ok) throw unauthorized("invalid_credentials", "Email or password is incorrect");
-  const memberships = await ctx.db.query<{ workspace_id: string; role: Role; name: string }>(
-    `SELECT m.workspace_id, m.role, w.name FROM memberships m JOIN workspaces w ON w.id = m.workspace_id
-      WHERE m.user_id = $1 ORDER BY w.name, w.id`,
-    [row.id],
-  );
-  const membership = workspaceId ? memberships.rows.find((m) => m.workspace_id === workspaceId) : memberships.rows[0];
-  if (!membership) throw unauthorized("invalid_credentials", "Email or password is incorrect");
   const token = randomToken();
   const sessionId = newId();
-  await ctx.db.query("INSERT INTO sessions (id, token_hash, user_id, workspace_id, created_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6)", [
-    sessionId,
-    sha256Hex(token),
-    row.id,
-    membership.workspace_id,
-    now,
-    addSeconds(now, ctx.settings.sessionTtlSeconds),
-  ]);
+  // Password verification is slow and runs outside any transaction, so a password reset can commit while it is in flight.
+  // The session is therefore created under a lock on the user row and only if the hash that was verified is still the
+  // account's hash: a reset either commits first (this login fails) or waits and then revokes the session created here.
+  const membership = await ctx.db.transaction(async (tx) => {
+    const current = await tx.query<{ password_hash: string }>("SELECT password_hash FROM users WHERE id = $1 FOR SHARE", [row.id]);
+    if (current.rows[0]?.password_hash !== row.password_hash) throw unauthorized("invalid_credentials", "Email or password is incorrect");
+    const memberships = await tx.query<{ workspace_id: string; role: Role; name: string }>(
+      `SELECT m.workspace_id, m.role, w.name FROM memberships m JOIN workspaces w ON w.id = m.workspace_id
+        WHERE m.user_id = $1 ORDER BY w.name, w.id`,
+      [row.id],
+    );
+    const chosen = workspaceId ? memberships.rows.find((m) => m.workspace_id === workspaceId) : memberships.rows[0];
+    if (!chosen) throw unauthorized("invalid_credentials", "Email or password is incorrect");
+    await tx.query("INSERT INTO sessions (id, token_hash, user_id, workspace_id, created_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6)", [
+      sessionId,
+      sha256Hex(token),
+      row.id,
+      chosen.workspace_id,
+      now,
+      addSeconds(now, ctx.settings.sessionTtlSeconds),
+    ]);
+    return chosen;
+  });
   return {
     token,
     csrfToken: csrfFor(ctx, token),
@@ -197,7 +205,7 @@ export async function bootstrapAdmin(ctx: Ctx, input: BootstrapInput): Promise<B
       }
     }
     const userId = await grantUser(tx, { workspaceId, email: input.email, password: input.password, role: "admin", at, existingUser: input.existingAccount ?? "refuse" });
-    await audit(tx, { workspaceId, leaseId: null, actorRef: "cli:local", action: "admin.bootstrapped", at, ...(reset ? { metadata: { existing_account_password_reset: true } } : {}) });
+    await audit(tx, { workspaceId, leaseId: null, actorRef: "cli:local", action: "admin.bootstrapped", at, ...(reset ? { metadata: { existing_account_relinked: true } } : {}) });
     return { workspaceId, userId, created: { workspace: !existing.rows[0], user: !userExisted }, passwordSet: !userExisted || reset };
   });
 }
@@ -229,11 +237,13 @@ export const workerPrincipal = (workspaceId: string, workspaceName = ""): Princi
 
 /**
  * Fixed-window limiter for anonymous entry points (login). In-memory per process, bounded.
- * At capacity a new key fails closed (`"deny"`), evicts the oldest bucket (`"evict-oldest"`, the per-address limiter: an
- * attacker rotating source addresses must not be able to lock every legitimate client out) or evicts the bucket with the
- * fewest hits (`"evict-least-used"`, the per-account limiter). The last one keeps both properties the account limiter
- * needs: an account being guessed has a high count and keeps its budget, while a spray of one-off usernames only evicts
- * other one-off buckets and can never lock out an account the limiter has not seen yet.
+ * At capacity a new key either fails closed (`"deny"`, the per-account limiter: never reset a targeted account's budget)
+ * or evicts the oldest bucket (`"evict-oldest"`, the per-address limiter: an attacker rotating source addresses must not
+ * be able to lock every legitimate client out).
+ *
+ * The account limiter deliberately does not evict: any eviction rule lets an attacker who fills the limiter push a
+ * targeted account's bucket out and guess past its budget. The price is that a full limiter refuses accounts it has not
+ * seen; `createLimiters` sizes it so that filling it takes a sustained flood from about a thousand source addresses.
  */
 export class RateLimiter {
   private readonly hits = new Map<string, { count: number; resetAt: number }>();
@@ -242,7 +252,7 @@ export class RateLimiter {
     private readonly limit: number,
     private readonly windowMs: number,
     private readonly maxBuckets = 10_000,
-    private readonly whenFull: "deny" | "evict-oldest" | "evict-least-used" = "deny",
+    private readonly whenFull: "deny" | "evict-oldest" = "deny",
   ) {}
 
   take(key: string, nowMs: number): number | null {
@@ -251,18 +261,8 @@ export class RateLimiter {
     if (!entry) {
       if (this.hits.size >= this.maxBuckets) {
         if (this.whenFull === "deny") return Math.ceil(this.windowMs / 1000);
-        let victim = this.hits.keys().next().value;
-        if (this.whenFull === "evict-least-used") {
-          let fewest = Number.POSITIVE_INFINITY;
-          for (const [bucket, value] of this.hits) {
-            if (value.count < fewest) {
-              fewest = value.count;
-              victim = bucket;
-              if (fewest <= 1) break;
-            }
-          }
-        }
-        if (victim !== undefined) this.hits.delete(victim);
+        const oldest = this.hits.keys().next().value;
+        if (oldest !== undefined) this.hits.delete(oldest);
       }
       this.hits.set(key, { count: 1, resetAt: nowMs + this.windowMs });
       return null;

@@ -489,10 +489,20 @@ describe("report data, doctor and the offline demo", () => {
       expect(await authenticateSession(ctx, oldSession.token)).toBeNull();
       await expect(login(ctx, "second@example.test", "another-long-password")).rejects.toMatchObject({ status: 401 });
       const audited = (await fresh.db.query<{ redacted_metadata: Record<string, unknown> }>("SELECT redacted_metadata FROM audit_events WHERE action = 'admin.bootstrapped' AND workspace_id = $1 ORDER BY seq DESC LIMIT 1", [linked.workspaceId])).rows[0];
-      expect(audited?.redacted_metadata).toMatchObject({ existing_account_password_reset: true });
+      expect(audited?.redacted_metadata).toMatchObject({ existing_account_relinked: true });
       // Already a member here: still a 409, reset or not, and the password is left alone.
       await expect(bootstrapAdmin(ctx, { email: "second@example.test", password: "a-third-long-password", workspaceName: "Second", existingAccount: "reset-password" })).rejects.toMatchObject({ status: 409, code: "already_member" });
       expect(await verifyPassword("cli-supplied-other-password", await hashOf())).toBe(true);
+      // A login that verified the OLD password while the reset was committing must not get a session: the reset lands
+      // between the slow password check and session creation, and the session is bound to the hash that was verified.
+      const racingDb = Object.create(ctx.db) as typeof ctx.db;
+      racingDb.transaction = async (fn) => {
+        await bootstrapAdmin(ctx, { email: "third@example.test", password: "operator-reset-long-password", workspaceName: "Ops", existingAccount: "reset-password" });
+        return ctx.db.transaction(fn);
+      };
+      await expect(login({ ...ctx, db: racingDb }, "third@example.test", "yet-another-long-password", made.workspaceId)).rejects.toMatchObject({ status: 401 });
+      expect((await fresh.db.query("SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.email = 'third@example.test' AND s.revoked_at IS NULL")).rows).toHaveLength(0);
+      expect((await login(ctx, "third@example.test", "operator-reset-long-password", made.workspaceId)).principal.role).toBe("admin");
       await expect(cliPrincipal(ctx)).rejects.toMatchObject({ code: "validation_failed" });
       await expect(cliPrincipal(ctx, "missing")).rejects.toMatchObject({ status: 404 });
     } finally {

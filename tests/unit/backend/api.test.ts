@@ -238,18 +238,21 @@ describe("authentication", () => {
     }
   });
 
-  it("a full account limiter never locks out an unseen account, and a spray cannot reset a guessed account's budget", () => {
+  it("a full account limiter fails closed for new accounts and never resets a guessed account's budget", () => {
     const now = env.clock().getTime();
-    const account = new RateLimiter(3, 60_000, 3, "evict-least-used");
+    const account = new RateLimiter(3, 60_000, 3);
     for (let i = 0; i < 4; i += 1) account.take("target", now);
     expect(account.take("target", now)).toBe(60);
-    // A spray of one-off usernames fills the limiter; every new name is still admitted and only other one-off buckets go.
-    for (let i = 0; i < 50; i += 1) expect(account.take(`spray-${i}`, now)).toBeNull();
-    expect(account.take("legitimate-user", now)).toBeNull();
+    account.take("decoy-1", now);
+    account.take("decoy-1", now);
+    account.take("decoy-2", now);
+    account.take("decoy-2", now);
+    // Full. No spray of fresh names, whatever the other buckets' counts, can push the target's bucket out.
+    for (let i = 0; i < 20; i += 1) expect(account.take(`spray-${i}`, now)).toBe(60);
     expect(account.take("target", now)).toBe(60);
   });
 
-  it("the address limiter evicts the oldest bucket at capacity (no global lockout); a deny limiter fails closed", () => {
+  it("the address limiter evicts the oldest bucket at capacity (no global lockout); the account limiter still fails closed", () => {
     const now = env.clock().getTime();
     const account = new RateLimiter(10, 60_000, 2);
     expect(account.take("a", now)).toBeNull();
