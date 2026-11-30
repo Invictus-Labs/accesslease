@@ -12,7 +12,7 @@ import { canonicalJson, contentHash } from "../../../src/domain/canonical.js";
 import { verifyPassword } from "../../../src/crypto.js";
 import { AppError } from "../../../src/errors.js";
 import { migrate } from "../../../src/db/migrate.js";
-import { bootstrapAdmin, cliPrincipal } from "../../../src/services/auth.js";
+import { authenticateSession, bootstrapAdmin, cliPrincipal, login } from "../../../src/services/auth.js";
 import { runDoctor } from "../../../src/services/doctor.js";
 import { exportBundle, getImportedLease, getLeaseEvidence, importBundle, listImports, verifyBundle } from "../../../src/services/evidence.js";
 import { closeLease, getLease, requestLease, revokeLease } from "../../../src/services/leases.js";
@@ -456,6 +456,7 @@ describe("report data, doctor and the offline demo", () => {
       await expect(cliPrincipal(ctx)).rejects.toMatchObject({ status: 404 });
       const made = await bootstrapAdmin(ctx, { email: "Admin@Example.test", password: "a-long-synthetic-password", workspaceName: "Ops" });
       expect(made.created).toEqual({ workspace: true, user: true });
+      expect(made.passwordSet).toBe(true);
       await expect(bootstrapAdmin(ctx, { email: "admin@example.test", password: "a-long-synthetic-password", workspaceName: "Ops" })).rejects.toMatchObject({ status: 409 });
       const second = await bootstrapAdmin(ctx, { email: "second@example.test", password: "another-long-password", workspaceName: "Ops" });
       expect(second.workspaceId).toBe(made.workspaceId);
@@ -465,13 +466,33 @@ describe("report data, doctor and the offline demo", () => {
       expect(await cliPrincipal(ctx, "Ops")).toMatchObject({ workspaceId: made.workspaceId });
       expect(await cliPrincipal(ctx, made.workspaceId)).toMatchObject({ workspaceId: made.workspaceId });
       await bootstrapAdmin(ctx, { email: "third@example.test", password: "yet-another-long-password", workspaceName: "Second" });
-      // The trusted local CLI may link an existing account to another workspace, but never sets the password it was given.
-      const linked = await bootstrapAdmin(ctx, { email: "second@example.test", password: "cli-supplied-other-password", workspaceName: "Second" });
+      // An email that already has an account elsewhere is never made an admin while it keeps a password someone else chose
+      // (an admin of one workspace could have pre-created it). The default refuses and changes nothing, even a new workspace.
+      const hashOf = async () => (await fresh.db.query<{ password_hash: string }>("SELECT password_hash FROM users WHERE id = $1", [second.userId])).rows[0]?.password_hash as string;
+      const memberships = async () => (await fresh.db.query("SELECT 1 FROM memberships WHERE user_id = $1", [second.userId])).rows.length;
+      const before = await hashOf();
+      const oldSession = await login(ctx, "second@example.test", "another-long-password");
+      await expect(bootstrapAdmin(ctx, { email: "second@example.test", password: "cli-supplied-other-password", workspaceName: "Second" })).rejects.toMatchObject({ status: 409, code: "account_exists" });
+      await expect(bootstrapAdmin(ctx, { email: "Second@Example.test", password: "cli-supplied-other-password", workspaceName: "Brand New" })).rejects.toMatchObject({ status: 409, code: "account_exists" });
+      expect(await hashOf()).toBe(before);
+      expect(await memberships()).toBe(1);
+      expect((await fresh.db.query("SELECT 1 FROM workspaces WHERE name = 'Brand New'")).rows).toHaveLength(0);
+      expect(await authenticateSession(ctx, oldSession.token)).not.toBeNull();
+      // The explicit reset links the account, replaces its password and revokes every session it had.
+      const linked = await bootstrapAdmin(ctx, { email: "second@example.test", password: "cli-supplied-other-password", workspaceName: "Second", existingAccount: "reset-password" });
       expect(linked.created).toEqual({ workspace: false, user: false });
+      expect(linked.passwordSet).toBe(true);
       expect(linked.userId).toBe(second.userId);
-      const hash = (await fresh.db.query<{ password_hash: string }>("SELECT password_hash FROM users WHERE id = $1", [second.userId])).rows[0]?.password_hash as string;
-      expect(await verifyPassword("another-long-password", hash)).toBe(true);
-      expect(await verifyPassword("cli-supplied-other-password", hash)).toBe(false);
+      expect(await verifyPassword("another-long-password", await hashOf())).toBe(false);
+      expect(await verifyPassword("cli-supplied-other-password", await hashOf())).toBe(true);
+      expect(await memberships()).toBe(2);
+      expect(await authenticateSession(ctx, oldSession.token)).toBeNull();
+      await expect(login(ctx, "second@example.test", "another-long-password")).rejects.toMatchObject({ status: 401 });
+      const audited = (await fresh.db.query<{ redacted_metadata: Record<string, unknown> }>("SELECT redacted_metadata FROM audit_events WHERE action = 'admin.bootstrapped' AND workspace_id = $1 ORDER BY seq DESC LIMIT 1", [linked.workspaceId])).rows[0];
+      expect(audited?.redacted_metadata).toMatchObject({ existing_account_password_reset: true });
+      // Already a member here: still a 409, reset or not, and the password is left alone.
+      await expect(bootstrapAdmin(ctx, { email: "second@example.test", password: "a-third-long-password", workspaceName: "Second", existingAccount: "reset-password" })).rejects.toMatchObject({ status: 409, code: "already_member" });
+      expect(await verifyPassword("cli-supplied-other-password", await hashOf())).toBe(true);
       await expect(cliPrincipal(ctx)).rejects.toMatchObject({ code: "validation_failed" });
       await expect(cliPrincipal(ctx, "missing")).rejects.toMatchObject({ status: 404 });
     } finally {

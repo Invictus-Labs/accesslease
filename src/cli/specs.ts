@@ -28,6 +28,7 @@ export const COMMAND_SPECS: Record<string, CommandSpec> = {
       email: { type: "string", value: "EMAIL", description: "Administrator email", required: true },
       "password-file": { type: "string", value: "PATH", description: "Read the password from a file readable only by you (mode 0600)" },
       "password-out": { type: "string", value: "PATH", description: "When the password is generated, write it to this new 0600 file instead of printing it" },
+      "reset-existing-password": { type: "boolean", description: "If the email already has an account in another workspace: make it an administrator here, replace its password and sign it out everywhere (without this flag such an email is refused)" },
     },
   },
   demo: {

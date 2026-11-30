@@ -61,12 +61,20 @@ export interface BootstrapInput {
   email: string;
   password: string;
   workspaceName: string;
+  /**
+   * What to do when the email already has an account (accounts are installation-wide). `"refuse"` (default) changes
+   * nothing. `"reset-password"` makes it an admin here, replaces its password with the supplied one and revokes every
+   * session it has: an existing account is never made an admin while it keeps a password someone else may know.
+   */
+  existingAccount?: "refuse" | "reset-password";
 }
 
 export interface BootstrapResult {
   workspaceId: string;
   userId: string;
   created: { workspace: boolean; user: boolean };
+  /** true when the supplied password is now the account's password (new account, or an existing one that was reset). */
+  passwordSet: boolean;
 }
 
 // ---- worker / sweep ----------------------------------------------------------

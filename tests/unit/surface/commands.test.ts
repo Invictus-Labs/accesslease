@@ -139,7 +139,7 @@ describe("bootstrap-admin", () => {
     const r = await run(base, {}, { ...a.deps, randomPassword: () => "generated-pass-ABC123" });
     expect(r.code).toBe(0);
     expect(r.out).toContain("generated password (shown once, copy it now): generated-pass-ABC123");
-    expect(a.svc.bootstrapAdmin).toHaveBeenCalledWith(a.ctx, { email: "admin@example.test", password: "generated-pass-ABC123", workspaceName: "Demo" });
+    expect(a.svc.bootstrapAdmin).toHaveBeenCalledWith(a.ctx, { email: "admin@example.test", password: "generated-pass-ABC123", workspaceName: "Demo", existingAccount: "refuse" });
     expect(a.svc.migrate).toHaveBeenCalled();
     const real = withSvc();
     const r2 = await run(base, {}, real.deps);
@@ -194,12 +194,21 @@ describe("bootstrap-admin", () => {
   });
 
   it("does not print a password when the administrator already exists", async () => {
-    const a = withSvc({ bootstrapAdmin: vi.fn(async () => ({ workspaceId: "ws-1", userId: "u-1", created: { workspace: false, user: false } })) });
+    const a = withSvc({ bootstrapAdmin: vi.fn(async () => ({ workspaceId: "ws-1", userId: "u-1", created: { workspace: false, user: false }, passwordSet: false })) });
     const r = await run(base, {}, { ...a.deps, randomPassword: () => "generated-pass-ABC123" });
     expect(r.code).toBe(0);
     expect(r.out).toContain("already existed");
     expect(r.out).toContain("no password was set or shown");
     expect(r.out).not.toContain("generated-pass-ABC123");
+  });
+
+  it("--reset-existing-password asks the service to reset, then reports the reset and shows the new password once", async () => {
+    const a = withSvc({ bootstrapAdmin: vi.fn(async () => ({ workspaceId: "ws-1", userId: "u-1", created: { workspace: false, user: false }, passwordSet: true })) });
+    const r = await run([...base, "--reset-existing-password"], {}, { ...a.deps, randomPassword: () => "generated-pass-ABC123" });
+    expect(r.code).toBe(0);
+    expect(a.svc.bootstrapAdmin).toHaveBeenCalledWith(a.ctx, expect.objectContaining({ existingAccount: "reset-password" }));
+    expect(r.out).toContain("previous password no longer works");
+    expect(r.out).toContain("generated-pass-ABC123");
   });
 });
 

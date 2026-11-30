@@ -36,12 +36,13 @@ export async function createWorkspace(tx: Queryable, ctx: Pick<Ctx, "settings">,
  * Accounts are installation-wide, so an email that already has an account is never silently adopted with a password the
  * caller chose: that would let an admin of one workspace pre-create an account for someone else's email and then sign in
  * to every workspace that later adds the same email. `existingUser: "refuse"` (the default, used by the members route)
- * rejects such an email with `409 account_exists` and changes nothing. Only the trusted local operator CLI passes
- * `"adopt"`, and it reports that the account already existed and that no password was set.
+ * rejects such an email with `409 account_exists` and changes nothing. `"reset-password"` is for the trusted local
+ * operator CLI only, and only on its explicit flag: it links the account, replaces its password with the supplied one
+ * and revokes all of its sessions, so whoever chose the old password gains nothing from the new membership.
  */
 export async function grantUser(
   tx: Queryable,
-  input: { workspaceId: string; email: string; password: string; role: Role; at: Date; existingUser?: "refuse" | "adopt" },
+  input: { workspaceId: string; email: string; password: string; role: Role; at: Date; existingUser?: "refuse" | "reset-password" },
 ): Promise<string> {
   const email = input.email.trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+$/.test(email) || email.length > 320) throw unprocessable("validation_failed", "A valid email is required");
@@ -60,6 +61,11 @@ export async function grantUser(
   }
   const member = await tx.query("SELECT 1 FROM memberships WHERE workspace_id = $1 AND user_id = $2", [input.workspaceId, userId]);
   if (member.rows.length > 0) throw conflict("already_member", "User is already a member of this workspace");
+  if (existing.rows[0]) {
+    // Existing account, explicit reset: the old password and every session issued under it stop working before the grant.
+    await tx.query("UPDATE users SET password_hash = $1 WHERE id = $2", [await hashPassword(input.password), userId]);
+    await tx.query("UPDATE sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL", [input.at, userId]);
+  }
   await tx.query("INSERT INTO memberships (workspace_id, user_id, role) VALUES ($1,$2,$3)", [input.workspaceId, userId, input.role]);
   return userId;
 }
@@ -169,7 +175,9 @@ export async function addMember(ctx: Ctx, principal: Principal, input: { email: 
 
 /**
  * Local admin bootstrap used by `accesslease bootstrap-admin`. There is no default password and no HTTP route for it.
- * Creates the workspace when absent; an existing workspace is reused. A user that is already an admin there is a 409.
+ * Creates the workspace when absent; an existing workspace is reused. A user that is already a member there is a 409.
+ * An email that already has an account elsewhere is refused (`409 account_exists`) unless the operator asked for
+ * `existingAccount: "reset-password"`; nothing is created or changed on a refusal.
  */
 export async function bootstrapAdmin(ctx: Ctx, input: BootstrapInput): Promise<BootstrapResult> {
   const at = ctx.clock();
@@ -178,9 +186,19 @@ export async function bootstrapAdmin(ctx: Ctx, input: BootstrapInput): Promise<B
     const existing = await tx.query<{ id: string }>("SELECT id FROM workspaces WHERE name = $1 ORDER BY created_at LIMIT 1", [name]);
     const workspaceId = existing.rows[0]?.id ?? (await createWorkspace(tx, ctx, name, at));
     const userExisted = (await tx.query("SELECT 1 FROM users WHERE email = $1", [input.email.trim().toLowerCase()])).rows.length > 0;
-    const userId = await grantUser(tx, { workspaceId, email: input.email, password: input.password, role: "admin", at, existingUser: "adopt" });
-    await audit(tx, { workspaceId, leaseId: null, actorRef: "cli:local", action: "admin.bootstrapped", at });
-    return { workspaceId, userId, created: { workspace: !existing.rows[0], user: !userExisted } };
+    const reset = userExisted && input.existingAccount === "reset-password";
+    if (userExisted && !reset) {
+      const member = await tx.query("SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = $1 AND u.email = $2", [workspaceId, input.email.trim().toLowerCase()]);
+      if (member.rows.length === 0) {
+        throw conflict(
+          "account_exists",
+          "An account with this email already exists in this installation; nothing was changed. To make it an administrator here, re-run with --reset-existing-password: that replaces its password and signs it out everywhere",
+        );
+      }
+    }
+    const userId = await grantUser(tx, { workspaceId, email: input.email, password: input.password, role: "admin", at, existingUser: input.existingAccount ?? "refuse" });
+    await audit(tx, { workspaceId, leaseId: null, actorRef: "cli:local", action: "admin.bootstrapped", at, ...(reset ? { metadata: { existing_account_password_reset: true } } : {}) });
+    return { workspaceId, userId, created: { workspace: !existing.rows[0], user: !userExisted }, passwordSet: !userExisted || reset };
   });
 }
 
@@ -211,9 +229,11 @@ export const workerPrincipal = (workspaceId: string, workspaceName = ""): Princi
 
 /**
  * Fixed-window limiter for anonymous entry points (login). In-memory per process, bounded.
- * At capacity a new key either fails closed (`"deny"`, the per-account limiter: never reset a targeted account's budget)
- * or evicts the oldest bucket (`"evict-oldest"`, the per-address limiter: an attacker rotating source addresses must not
- * be able to lock every legitimate client out).
+ * At capacity a new key fails closed (`"deny"`), evicts the oldest bucket (`"evict-oldest"`, the per-address limiter: an
+ * attacker rotating source addresses must not be able to lock every legitimate client out) or evicts the bucket with the
+ * fewest hits (`"evict-least-used"`, the per-account limiter). The last one keeps both properties the account limiter
+ * needs: an account being guessed has a high count and keeps its budget, while a spray of one-off usernames only evicts
+ * other one-off buckets and can never lock out an account the limiter has not seen yet.
  */
 export class RateLimiter {
   private readonly hits = new Map<string, { count: number; resetAt: number }>();
@@ -222,7 +242,7 @@ export class RateLimiter {
     private readonly limit: number,
     private readonly windowMs: number,
     private readonly maxBuckets = 10_000,
-    private readonly whenFull: "deny" | "evict-oldest" = "deny",
+    private readonly whenFull: "deny" | "evict-oldest" | "evict-least-used" = "deny",
   ) {}
 
   take(key: string, nowMs: number): number | null {
@@ -231,8 +251,18 @@ export class RateLimiter {
     if (!entry) {
       if (this.hits.size >= this.maxBuckets) {
         if (this.whenFull === "deny") return Math.ceil(this.windowMs / 1000);
-        const oldest = this.hits.keys().next().value;
-        if (oldest !== undefined) this.hits.delete(oldest);
+        let victim = this.hits.keys().next().value;
+        if (this.whenFull === "evict-least-used") {
+          let fewest = Number.POSITIVE_INFINITY;
+          for (const [bucket, value] of this.hits) {
+            if (value.count < fewest) {
+              fewest = value.count;
+              victim = bucket;
+              if (fewest <= 1) break;
+            }
+          }
+        }
+        if (victim !== undefined) this.hits.delete(victim);
       }
       this.hits.set(key, { count: 1, resetAt: nowMs + this.windowMs });
       return null;

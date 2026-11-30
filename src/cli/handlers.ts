@@ -82,13 +82,14 @@ export async function bootstrapAdmin({ flags, env, io, deps }: HandlerInput): Pr
   if (out) assertWritable(out, false);
   return withRuntime(env, deps, async ({ svc, ctx }) => {
     await svc.migrate(ctx);
-    const result = await svc.bootstrapAdmin(ctx, { email, password, workspaceName });
+    const result = await svc.bootstrapAdmin(ctx, { email, password, workspaceName, existingAccount: flags["reset-existing-password"] === true ? "reset-password" : "refuse" });
     io.out(`workspace ${result.workspaceId}${result.created.workspace ? " (created)" : " (already existed)"}`);
     io.out(`administrator ${email}${result.created.user ? " (created)" : " (already existed)"}`);
-    if (!result.created.user) {
+    if (!result.passwordSet) {
       io.out("No change: the administrator already exists, so no password was set or shown.");
       return EXIT.OK;
     }
+    if (!result.created.user) io.out("The existing account is now an administrator of this workspace. Its previous password no longer works and all of its sessions were signed out.");
     if (!generated) {
       io.out("The password you supplied is set. It is not stored anywhere readable.");
     } else if (out) {
