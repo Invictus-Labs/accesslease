@@ -17,12 +17,16 @@ export { unresolvedCount } from "./unresolved.js";
 export async function getReportData(ctx: Ctx, principal: Principal, options: ReportOptions = {}): Promise<ReportData> {
   requireRole(principal, "viewer");
   const limit = Math.min(options.limit ?? 1000, 1000);
-  // Summary counts come from SQL over the WHOLE workspace (or the requested subset), never from the truncated list, so an unresolved
+  // Counts and maximum delay cover the WHOLE workspace (or the requested subset), never the truncated list, so an unresolved
   // lease can not be hidden by the list limit. The list keeps the newest `limit` leases (shown oldest first).
   const subset = options.leaseIds ?? null;
   const counts = (
-    await ctx.db.query<{ state: string; n: number }>(
-      "SELECT state::text AS state, count(*)::int AS n FROM leases WHERE workspace_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2::uuid[])) GROUP BY state",
+    await ctx.db.query<{ state: string; n: number; max_delay: number | null }>(
+      `SELECT state::text AS state, count(*)::int AS n,
+              MAX(EXTRACT(EPOCH FROM (close_requested_at - expires_at))::float8)
+                FILTER (WHERE close_reason = 'expired' AND close_requested_at IS NOT NULL) AS max_delay
+         FROM leases WHERE workspace_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2::uuid[]))
+        GROUP BY state`,
       [principal.workspaceId, subset],
     )
   ).rows;
@@ -37,18 +41,13 @@ export async function getReportData(ctx: Ctx, principal: Principal, options: Rep
   const byState = Object.fromEntries(WIRE_STATES.map((s) => [s, 0])) as Record<WireLeaseState, number>;
   const labels = new Map<string, ProviderLabel>();
   let maxDelay: number | null = null;
-  for (const { state, n } of counts) byState[state.toLowerCase() as WireLeaseState] = n;
+  for (const { state, n, max_delay } of counts) {
+    byState[state.toLowerCase() as WireLeaseState] = n;
+    if (max_delay !== null) maxDelay = maxDelay === null ? max_delay : Math.max(maxDelay, max_delay);
+  }
   const workspaceTotal = counts.reduce((sum, c) => sum + c.n, 0);
   const kinds = (await ctx.db.query<{ kind: ProviderKind }>("SELECT DISTINCT provider_kind::text AS kind FROM leases WHERE workspace_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2::uuid[]))", [principal.workspaceId, subset])).rows;
   for (const { kind } of kinds) labels.set(kind, labelForKind(kind));
-  const delays = (
-    await ctx.db.query<{ delay: number }>(
-      `SELECT EXTRACT(EPOCH FROM (close_requested_at - expires_at))::float8 AS delay FROM leases
-        WHERE workspace_id = $1 AND close_reason = 'expired' AND close_requested_at IS NOT NULL AND ($2::uuid[] IS NULL OR id = ANY($2::uuid[]))`,
-      [principal.workspaceId, options.leaseIds ?? null],
-    )
-  ).rows;
-  for (const { delay } of delays) maxDelay = maxDelay === null ? delay : Math.max(maxDelay, delay);
   const imports = (await listImports(ctx, principal)).map((i) => ({ import_id: i.import_id, bundle_hash: i.bundle_hash, lease_count: i.lease_count, imported_at: i.imported_at }));
   const data: ReportData = {
     schema_version: 1,
