@@ -273,11 +273,31 @@ export async function importBundle(ctx: Ctx, principal: Principal, bytes: Uint8A
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
       [importId, principal.workspaceId, bundle.bundle_hash, bundle.source.workspace_id, bundle.schema_version, bundle.exported_at, now, principal.actorRef, leaseDocs.size],
     );
+    // Limit both round trips and buffered JSON. A single larger verified document still imports on its own.
+    const maxBatchRows = 25;
+    const maxBatchBytes = 1024 * 1024;
+    const values: string[] = [];
+    const params: string[] = [importId, principal.workspaceId];
+    let batchBytes = 0;
+    const flush = async () => {
+      if (!values.length) return;
+      await tx.query(`INSERT INTO imported_leases (import_id, workspace_id, lease_id, doc, doc_hash) VALUES ${values.join(",")}`, params);
+      values.length = 0;
+      params.length = 2;
+      batchBytes = 0;
+    };
     for (const leaseId of leaseDocs.keys()) {
       // Store the document exactly as bundled (not the schema-parsed copy) so its recorded hash stays verifiable on every read.
       const stored = bundle.files[`leases/${leaseId}.json`];
-      await tx.query("INSERT INTO imported_leases (import_id, workspace_id, lease_id, doc, doc_hash) VALUES ($1,$2,$3,$4,$5)", [importId, principal.workspaceId, leaseId, JSON.stringify(stored), contentHash(stored)]);
+      const json = JSON.stringify(stored);
+      const size = Buffer.byteLength(json);
+      if (values.length === maxBatchRows || batchBytes + size > maxBatchBytes) await flush();
+      const offset = params.length;
+      values.push(`($1,$2,$${offset + 1},$${offset + 2},$${offset + 3})`);
+      params.push(leaseId, json, contentHash(stored));
+      batchBytes += size;
     }
+    await flush();
     await tx.query(
       `INSERT INTO audit_events (id, workspace_id, lease_id, actor_ref, action, occurred_at, redacted_metadata) VALUES ($1,$2,NULL,$3,'evidence.imported',$4,$5)`,
       [newId(), principal.workspaceId, principal.actorRef, now, JSON.stringify({ lease_count: leaseDocs.size, bundle_hash: bundle.bundle_hash })],
