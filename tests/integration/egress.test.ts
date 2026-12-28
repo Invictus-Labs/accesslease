@@ -26,13 +26,13 @@ const denied = async (promise: Promise<unknown>): Promise<string> => {
 describe("private address classification", () => {
   const privateAddresses = [
     { label: "IPv4 loopback", address: "127.0.0.1" },
-    { label: "IPv4 loopback range upper end", address: "127.255.255.254" },
+    { label: "IPv4 loopback range, last host address below the upper end", address: "127.255.255.254" },
     { label: "RFC 1918 class A block", address: "10.0.0.1" },
-    { label: "RFC 1918 class B block lower boundary", address: "172.16.0.1" },
+    { label: "RFC 1918 class B block, first host address above the lower boundary", address: "172.16.0.1" },
     { label: "RFC 1918 class B block upper boundary", address: "172.31.255.255" },
     { label: "RFC 1918 class C block", address: "192.168.0.1" },
     { label: "IPv4 link-local cloud metadata", address: "169.254.169.254" },
-    { label: "carrier-grade NAT block lower boundary", address: "100.64.0.1" },
+    { label: "carrier-grade NAT block, first host address above the lower boundary", address: "100.64.0.1" },
     { label: "IPv4 unspecified", address: "0.0.0.0" },
     { label: "IPv4 multicast", address: "224.0.0.1" },
     { label: "IPv4 reserved class E", address: "240.0.0.1" },
