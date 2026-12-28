@@ -335,6 +335,48 @@ describe("report data, doctor and the offline demo", () => {
     }
   });
 
+  it("summarizes expiry delays with state counts across the full report scope, before truncation", async () => {
+    const t = await makeEnv();
+    try {
+      const closing = async (delay: string | null, reason = "expired", operator = t.operator) => {
+        t.clock.advance(1);
+        const { id } = await requestLease(t.ctx, operator, goodRequest());
+        await t.ctx.db.query(
+          `UPDATE leases SET state = 'REVOKING', close_reason = $2, close_requested_at = expires_at + $3::interval WHERE id = $1`,
+          [id, reason, delay],
+        );
+        return id;
+      };
+      const oldest = await closing("7.1236 seconds");
+      await t.ctx.db.query("UPDATE leases SET state = 'REVOCATION_UNCONFIRMED' WHERE id = $1", [oldest]);
+      const foreign = await closing("60 seconds", "expired", t.other.operator);
+      const manual = await closing("40 seconds", "operator_revoked");
+      const missing = await closing(null);
+      const early = await closing("-1.25 seconds");
+      const onTime = await closing("0 seconds");
+      const newest = await closing("2 seconds");
+
+      const query = vi.spyOn(t.ctx.db, "query");
+      const data = await getReportData(t.ctx, t.viewer, { limit: 1 });
+      expect(data.leases.map((l) => l.id)).toEqual([newest]);
+      expect(data.summary.by_state).toMatchObject({ revocation_unconfirmed: 1, revoking: 5 });
+      expect(data.summary.max_revocation_request_delay_seconds).toBe(7.124);
+      // Summary, newest IDs, lease details and provider kinds. No separate scan returning each delay.
+      expect(query.mock.calls.filter(([sql]) => /\bFROM leases\b/i.test(sql)).length).toBeLessThanOrEqual(4);
+      query.mockRestore();
+
+      const maxDelay = async (...leaseIds: string[]) =>
+        (await getReportData(t.ctx, t.viewer, { leaseIds })).summary.max_revocation_request_delay_seconds;
+      expect(await maxDelay(newest, foreign, manual)).toBe(2);
+      expect(await maxDelay(early, onTime)).toBe(0);
+      expect(await maxDelay(early, missing)).toBe(-1.25);
+      expect(await maxDelay(manual, missing)).toBeNull();
+      expect(await maxDelay()).toBeNull();
+    } finally {
+      await t.drop();
+    }
+  });
+
   it("doctor diagnoses healthy, unresolved, overdue, not-ready and disconnected installations with exit codes", async () => {
     const d = await makeEnv();
     try {
