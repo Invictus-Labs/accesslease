@@ -24,13 +24,42 @@ const denied = async (promise: Promise<unknown>): Promise<string> => {
 };
 
 describe("private address classification", () => {
-  const privateAddresses = ["127.0.0.1", "127.255.255.254", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "240.0.0.1", "::1", "::", "fe80::1", "fc00::1", "fd12:3456::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1"];
-  const publicAddresses = ["192.0.2.1", "198.51.100.7", "203.0.113.9", "2001:db8::1", "172.15.255.255", "172.32.0.1", "100.63.255.255", "11.0.0.1"];
+  const privateAddresses = [
+    { label: "IPv4 loopback", address: "127.0.0.1" },
+    { label: "IPv4 loopback one below range top", address: "127.255.255.254" },
+    { label: "RFC 1918 class A block", address: "10.0.0.1" },
+    { label: "RFC 1918 class B one above start", address: "172.16.0.1" },
+    { label: "RFC 1918 class B block upper boundary", address: "172.31.255.255" },
+    { label: "RFC 1918 class C block", address: "192.168.0.1" },
+    { label: "IPv4 link-local cloud metadata", address: "169.254.169.254" },
+    { label: "carrier-grade NAT one above start", address: "100.64.0.1" },
+    { label: "IPv4 unspecified", address: "0.0.0.0" },
+    { label: "IPv4 multicast", address: "224.0.0.1" },
+    { label: "IPv4 reserved class E", address: "240.0.0.1" },
+    { label: "IPv6 loopback", address: "::1" },
+    { label: "IPv6 unspecified", address: "::" },
+    { label: "IPv6 link-local", address: "fe80::1" },
+    { label: "IPv6 unique-local fc prefix", address: "fc00::1" },
+    { label: "IPv6 unique-local fd prefix", address: "fd12:3456::1" },
+    { label: "IPv6 multicast", address: "ff02::1" },
+    { label: "IPv4-mapped IPv6 loopback in dotted form", address: "::ffff:127.0.0.1" },
+    { label: "IPv4-mapped IPv6 class A dotted form", address: "::ffff:10.0.0.1" },
+  ];
+  const publicAddresses = [
+    { label: "documentation block one", address: "192.0.2.1" },
+    { label: "documentation block two", address: "198.51.100.7" },
+    { label: "documentation block three", address: "203.0.113.9" },
+    { label: "IPv6 documentation prefix", address: "2001:db8::1" },
+    { label: "just below the RFC 1918 class B block", address: "172.15.255.255" },
+    { label: "just above the RFC 1918 class B block", address: "172.32.0.1" },
+    { label: "just below the carrier-grade NAT block", address: "100.63.255.255" },
+    { label: "just above the RFC 1918 class A block", address: "11.0.0.1" },
+  ];
 
-  it.each(privateAddresses)("%s is private", (address) => {
+  it.each(privateAddresses)("$label is private", ({ address }) => {
     expect(isPrivateAddress(address)).toBe(true);
   });
-  it.each(publicAddresses)("%s is not private", (address) => {
+  it.each(publicAddresses)("$label is not private", ({ address }) => {
     expect(isPrivateAddress(address)).toBe(false);
   });
 
